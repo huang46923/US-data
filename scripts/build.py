@@ -24,6 +24,11 @@ METRICS = {
     "eps": (["EarningsPerShareDiluted"], "USD/shares"),
     "ocf": (["NetCashProvidedByUsedInOperatingActivities"], "USD"),
     "cap": (["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"], "USD"),
+    "da":  (["DepreciationDepletionAndAmortization", "DepreciationAndAmortization", "DepreciationAmortizationAndAccretionNet",
+             "DepreciationAmortizationAndOther"], "USD"),   # 折舊＋攤銷合併列示的概念（EBITDA = 營業利益 + 折舊攤銷；現金流量表累計數，同樣用累計相減推單季）
+    "dep": (["Depreciation"], "USD"),                                               # 有些公司把折舊、無形資產攤銷分開列 → 沒有合併概念的季度，用兩者相加
+    "gw":  (["GoodwillImpairmentLoss", "GoodwillAndIntangibleAssetImpairment"], "USD"),   # 商譽（及無形資產）減損：一次性非現金費用，EBITDA 加回
+    "amo": (["AmortizationOfIntangibleAssets", "AmortizationOfAcquiredIntangibleAssets"], "USD"),
 }
 
 
@@ -86,6 +91,12 @@ def build_company(facts, keep=40):
         return None
     ends = sorted(base)[-keep:]
     o = {"e": ends, "ql": [qlabel(e) for e in ends], "fd": [base[e][1] for e in ends], "d4": [1 if base[e][2] else 0 for e in ends]}
+    da = dict(series.pop("da"))
+    dep, amo = series.pop("dep"), series.pop("amo")
+    for e in set(dep) | set(amo):                      # 該季沒有合併列示 → 折舊＋無形資產攤銷（有哪項加哪項）
+        if e not in da:
+            da[e] = ((dep[e][0] if e in dep else 0) + (amo[e][0] if e in amo else 0), None, 0)
+    series["da"] = da
     for k, s in series.items():
         o[k] = [s[e][0] if e in s else None for e in ends]
     return o
