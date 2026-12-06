@@ -18,7 +18,8 @@ METRICS = {
              "RevenuesNetOfInterestExpense", "SalesRevenueServicesNet", "RealEstateRevenueNet", "OperatingLeasesIncomeStatementLeaseRevenue",
              "InterestAndDividendIncomeOperating", "PremiumsEarnedNet"], "USD"),
     "gp":  (["GrossProfit"], "USD"),
-    "oi":  (["OperatingIncomeLoss"], "USD"),
+    "oi":  (["OperatingIncomeLoss", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+             "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"], "USD"),
     "ni":  (["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "IncomeLossFromContinuingOperations"], "USD"),
     "eps": (["EarningsPerShareDiluted"], "USD/shares"),
     "ocf": (["NetCashProvidedByUsedInOperatingActivities"], "USD"),
@@ -137,7 +138,8 @@ def main():
     tk = requests.get("https://www.sec.gov/files/company_tickers.json", headers=h, timeout=60)
     tk.raise_for_status()
     cik = {norm(v["ticker"]): "%010d" % v["cik_str"] for v in tk.json().values()}
-    uni = [{"t": t, "cik": cik.get(t), "idx": [i for i, L in (("sp500", sp), ("nq100", nq)) if t in L]} for t in tickers]
+    title = {norm(v["ticker"]): v.get("title", "") for v in tk.json().values()}
+    uni = [{"t": t, "n": title.get(t, ""), "cik": cik.get(t), "idx": [i for i, L in (("sp500", sp), ("nq100", nq)) if t in L]} for t in tickers]
     print("對得到 CIK：%d / %d" % (sum(1 for u in uni if u["cik"]), len(uni)))
 
     funds, fail, nodata = {}, [], []
