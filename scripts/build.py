@@ -14,10 +14,12 @@ OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 # ---- 要抓的欄位：key -> (us-gaap 概念優先順序, 單位, 是否為「期間流量」) ----
 METRICS = {
     "rev": (["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-             "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet"], "USD"),
+             "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
+             "RevenuesNetOfInterestExpense", "SalesRevenueServicesNet", "RealEstateRevenueNet", "OperatingLeasesIncomeStatementLeaseRevenue",
+             "InterestAndDividendIncomeOperating", "PremiumsEarnedNet"], "USD"),
     "gp":  (["GrossProfit"], "USD"),
     "oi":  (["OperatingIncomeLoss"], "USD"),
-    "ni":  (["NetIncomeLoss", "ProfitLoss"], "USD"),
+    "ni":  (["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "IncomeLossFromContinuingOperations"], "USD"),
     "eps": (["EarningsPerShareDiluted"], "USD/shares"),
     "ocf": (["NetCashProvidedByUsedInOperatingActivities"], "USD"),
     "cap": (["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"], "USD"),
@@ -138,7 +140,7 @@ def main():
     uni = [{"t": t, "cik": cik.get(t), "idx": [i for i, L in (("sp500", sp), ("nq100", nq)) if t in L]} for t in tickers]
     print("對得到 CIK：%d / %d" % (sum(1 for u in uni if u["cik"]), len(uni)))
 
-    funds, fail = {}, []
+    funds, fail, nodata = {}, [], []
     for i, u in enumerate(uni):
         if not u["cik"]:
             fail.append(u["t"]); continue
@@ -153,6 +155,8 @@ def main():
                 c = build_company(r.json())
                 if c:
                     funds[u["t"]] = c
+                else:
+                    nodata.append(u["t"])
                 break
             except Exception as e:
                 time.sleep(1 + attempt)
@@ -161,7 +165,8 @@ def main():
         time.sleep(0.15)                      # SEC 上限約 10 次/秒，這裡約 6 次/秒
         if i % 100 == 99:
             print("進度 %d / %d" % (i + 1, len(uni)))
-    print("季財報完成 %d 檔；失敗/缺資料 %d 檔：%s" % (len(funds), len(fail), ",".join(fail[:30])))
+    print("季財報完成 %d 檔；連線失敗 %d 檔：%s" % (len(funds), len(fail), ",".join(fail[:30])))
+    print("找不到營收序列 %d 檔：%s" % (len(nodata), ",".join(nodata)))
     if len(funds) < len(uni) * 0.8:
         sys.exit("成功比例太低，停止（不覆蓋舊資料）")
 
@@ -172,4 +177,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
