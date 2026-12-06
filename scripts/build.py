@@ -28,6 +28,9 @@ METRICS = {
              "DepreciationAmortizationAndOther"], "USD"),   # 折舊＋攤銷合併列示的概念（EBITDA = 營業利益 + 折舊攤銷；現金流量表累計數，同樣用累計相減推單季）
     "dep": (["Depreciation"], "USD"),                                               # 有些公司把折舊、無形資產攤銷分開列 → 沒有合併概念的季度，用兩者相加
     "gw":  (["GoodwillImpairmentLoss", "GoodwillAndIntangibleAssetImpairment"], "USD"),   # 商譽（及無形資產）減損：一次性非現金費用，EBITDA 加回
+    "tx":  (["IncomeTaxExpenseBenefit"], "USD"),                                    # 所得稅（算 ROIC 的稅率用）
+    "pt":  (["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+             "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"], "USD"),
     "amo": (["AmortizationOfIntangibleAssets", "AmortizationOfAcquiredIntangibleAssets"], "USD"),
 }
 
@@ -78,6 +81,22 @@ def quarterly(facts, concepts, unit):
     return out
 
 
+def instant(facts, concepts):
+    """資產負債表（時點數）：回傳 {期末日: 數值}。概念依優先順序，同一期末日取申報日最新。"""
+    gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    out = {}
+    for name in concepts:
+        best = {}
+        for x in (gaap.get(name, {}).get("units", {}).get("USD") or []):
+            if x.get("start") or not x.get("end"):
+                continue
+            if x["end"] not in best or x["filed"] > best[x["end"]]["filed"]:
+                best[x["end"]] = x
+        for e, x in best.items():
+            out.setdefault(e, x["val"])
+    return out
+
+
 def qlabel(end):
     """期末日 → 日曆季標籤（52/53 週會計年度期末日常落在月初，先往前推 10 天）。"""
     d = datetime.fromisoformat(end) - timedelta(days=10)
@@ -99,6 +118,13 @@ def build_company(facts, keep=40):
     series["da"] = da
     for k, s in series.items():
         o[k] = [s[e][0] if e in s else None for e in ends]
+    # 資產負債表：股東權益、有息負債、現金（算 ROE／ROIC 用）
+    eq = instant(facts, ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"])
+    ltd = instant(facts, ["LongTermDebt", "DebtAndCapitalLeaseObligations"])
+    nc, cu = instant(facts, ["LongTermDebtNoncurrent"]), instant(facts, ["LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings"])
+    dbt = {e: ltd[e] if e in ltd else nc.get(e, 0) + cu.get(e, 0) for e in set(ltd) | set(nc) | set(cu)}
+    cash = instant(facts, ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"])
+    o["eq"], o["dbt"], o["cash"] = [eq.get(e) for e in ends], [dbt.get(e) for e in ends], [cash.get(e) for e in ends]
     return o
 
 
