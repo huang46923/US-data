@@ -180,37 +180,115 @@ def nasdaq100():
     return wiki_table("Nasdaq-100", r"^(Ticker|Symbol)")
 
 
+SPAC_NAME = re.compile(r"warrant|\bunits?\b|\bright|preferred|depositary|\bADR\b|\bADS\b|acquisition corp|capital acquisition|\bnotes?\b|% ", re.I)
+
+
+def russell_auto(prev, n1=1000, n3=3000, band=0.15):
+    """自動版「類羅素3000」：Nasdaq 股票篩選器（含 NYSE、Nasdaq、NYSE American 全部上市股）依市值排名。
+    前 n1 名＝r1000（中大型），n1+1～n3 名＝r2000（小型）。和真的羅素指數差在：羅素用流通市值、每年 6／12 月才重組；
+    這裡每天更新，所以加上 ±15% 的緩衝區（上一版在 r1000 的，掉到 1150 名內都留著；在 r2000 的，升到 850 名以內才換組），避免邊界股天天換組。
+    排除：非美國公司、股價 < $1、權證／單位／特別股／ADR／SPAC。失敗回傳 None。"""
+    try:
+        r = requests.get("https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true",
+                         headers={"User-Agent": BROWSER_UA, "Accept": "application/json"}, timeout=90)
+        rows = r.json()["data"]["rows"]
+    except Exception as e:
+        print("Nasdaq 篩選器失敗：%s %s" % (type(e).__name__, e)); return None
+    num = lambda x: float(re.sub(r"[^0-9.]", "", str(x or "")) or 0)
+    ok = []
+    for x in rows:
+        t, nm = str(x.get("symbol") or "").strip(), str(x.get("name") or "")
+        if not re.match(r"^[A-Z]{1,5}$", t) or (x.get("country") or "") != "United States" or SPAC_NAME.search(nm):
+            continue
+        cap, px = num(x.get("marketCap")), num(x.get("lastsale"))
+        if cap > 0 and px >= 1:
+            ok.append((cap, norm(t)))
+    ok.sort(reverse=True)
+    if len(ok) < n3:
+        print("Nasdaq 篩選器只得到 %d 檔可用股票，視為異常" % len(ok)); return None
+    rank = {t: i + 1 for i, (c, t) in enumerate(ok)}
+    was1 = {u["t"] for u in prev if "r1000" in (u.get("idx") or [])}
+    if was1:   # 緩衝區：前 850 名一定在 r1000；上一版已在 r1000 的，1150 名內都留著
+        s1 = {t for t, k in rank.items() if k <= n1 * (1 - band) or (t in was1 and k <= n1 * (1 + band))}
+    else:      # 第一次（沒有上一版）：直接取前 1000 名
+        s1 = {t for t, k in rank.items() if k <= n1}
+    r2 = [t for t, k in rank.items() if t not in s1 and k <= n3]
+    print("Nasdaq 篩選器：可用 %d 檔；r1000 %d 檔（市值門檻約 %.1fB）、r2000 %d 檔（最小約 %.2fB）" % (
+        len(ok), len(s1), ok[n1 - 1][0] / 1e9, len(r2), ok[n3 - 1][0] / 1e9))
+    return sorted(s1), sorted(r2)
+
+
 ISHARES = {   # 羅素1000＋羅素2000＝羅素3000；用 iShares ETF 每日持股 CSV 取得成分股
     "r1000": ("https://www.ishares.com/us/products/239707/ishares-russell-1000-etf/1467271812596.ajax?fileType=csv&fileName=IWB_holdings&dataType=fund", 900),
     "r2000": ("https://www.ishares.com/us/products/239710/ishares-russell-2000-etf/1467271812596.ajax?fileType=csv&fileName=IWM_holdings&dataType=fund", 1800),
 }
 
 
+def parse_ishares(text):
+    """iShares 持股 CSV → 代號清單（只取股票）。表頭前有幾行基金說明；欄名可能帶引號或 BOM。找不到表頭回傳 None。"""
+    lines = text.lstrip("\ufeff").splitlines()
+    h0 = next((i for i, L in enumerate(lines) if L.lstrip("\ufeff").replace('"', "").startswith("Ticker,")), None)
+    if h0 is None:
+        return None
+    v = []
+    for row in csv.DictReader(lines[h0:]):
+        t, ac = (row.get("Ticker") or "").strip(), (row.get("Asset Class") or "").strip()
+        if ac == "Equity" and re.match(r"^[A-Za-z][A-Za-z.\-]{0,5}$", t):
+            v.append(norm(t))
+    return sorted(set(v))
+
+
 def russell(tag, prev):
-    """抓不到或數量低於下限 → 沿用上一版 universe.json 裡標同一個 tag 的名單。"""
+    """依序嘗試：① iShares 線上下載（先開產品頁拿 cookie）② 儲存庫裡手動放的 data/IWB_holdings.csv、IWM_holdings.csv
+    ③ 上一版 universe.json 裡標同一個 tag 的名單。羅素成分股只在每年 6、12 月重組時大幅變動，手動檔幾個月更新一次即可。"""
     url, need = ISHARES[tag]
-    r = None
+    page, fname = url.split("/1467271812596")[0], url.split("fileName=")[1].split("&")[0] + ".csv"
     try:
-        r = requests.get(url, headers={"User-Agent": BROWSER_UA, "Accept": "text/csv,*/*"}, timeout=60)
-        r.raise_for_status()
-        lines = r.text.lstrip("\ufeff").splitlines()
-        # 表頭前面有幾行基金說明；欄名可能帶引號（"Ticker","Name",…），比對前先去掉引號與 BOM
-        h0 = next((i for i, L in enumerate(lines) if L.lstrip("\ufeff").replace('"', "").startswith("Ticker,")), None)
-        if h0 is None:
-            raise ValueError("找不到表頭 Ticker，回應開頭：" + r.text[:200].replace("\n", " | "))
-        v = []
-        for row in csv.DictReader(lines[h0:]):
-            t, ac = (row.get("Ticker") or "").strip(), (row.get("Asset Class") or "").strip()
-            if ac == "Equity" and re.match(r"^[A-Za-z][A-Za-z.\-]{0,5}$", t):
-                v.append(norm(t))
-        if len(v) >= need:
-            return sorted(set(v))
-        print("%s 只抓到 %d 檔，視為異常" % (tag, len(v)))
+        s = requests.Session()
+        s.headers.update({"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
+        s.get(page, timeout=60)                                   # 產品頁：取得網站 cookie，直接抓 .ajax 會被導回網頁
+        r = s.get(url, headers={"Accept": "text/csv,*/*", "Referer": page}, timeout=60)
+        v = parse_ishares(r.text) if r.status_code == 200 else None
+        if v and len(v) >= need:
+            return v
+        print("%s（iShares 線上）失敗：HTTP %s，%s" % (tag, r.status_code, "找到 %d 檔" % len(v) if v else "回應開頭：" + r.text[:120].replace("\n", " ")))
     except Exception as e:
-        print("%s（iShares）抓取失敗：%s %s（HTTP %s）" % (tag, type(e).__name__, e, r.status_code if r is not None else "無回應"))
+        print("%s（iShares 線上）失敗：%s %s" % (tag, type(e).__name__, e))
+    fp = os.path.join(OUT, fname)
+    if os.path.exists(fp):
+        v = parse_ishares(open(fp, encoding="utf-8-sig", errors="replace").read())
+        if v and len(v) >= need:
+            print("%s 改用儲存庫手動檔 %s：%d 檔（檔案日期請看 CSV 開頭 Fund Holdings as of）" % (tag, fname, len(v)))
+            return v
+        print("%s 手動檔 %s 解析失敗或數量不足" % (tag, fname))
+    else:
+        print("%s 沒有手動檔 data/%s" % (tag, fname))
     old = [u["t"] for u in prev if tag in (u.get("idx") or [])]
     print("沿用上一版 %s 名單 %d 檔" % (tag, len(old)))
     return old
+
+
+def manual_russell(max_age=200):
+    """儲存庫手動檔 data/IWB_holdings.csv、IWM_holdings.csv（從 iShares 網站下載）＝官方成分股，優先使用。
+    檔案日期（CSV 開頭 Fund Holdings as of）超過 max_age 天視為過期，改用自動版。回傳 (r1, r2) 或 None。"""
+    out = []
+    for tag in ("r1000", "r2000"):
+        url, need = ISHARES[tag]
+        fname = url.split("fileName=")[1].split("&")[0] + ".csv"
+        fp = os.path.join(OUT, fname)
+        if not os.path.exists(fp):
+            print("沒有手動檔 data/%s，改用自動分組" % fname); return None
+        txt = open(fp, encoding="utf-8-sig", errors="replace").read()
+        v, m = parse_ishares(txt), re.search(r"Fund Holdings as of\W+([A-Za-z]{3}\s+\d{1,2},\s*\d{4})", txt)
+        asof = datetime.strptime(re.sub(r"\s+", " ", m.group(1)), "%b %d, %Y").date() if m else None
+        age = (date.today() - asof).days if asof else None
+        if not v or len(v) < need:
+            print("手動檔 %s 解析失敗或數量不足（%d 檔），改用自動分組" % (fname, len(v or []))); return None
+        if age is None or age > max_age:
+            print("手動檔 %s 日期 %s 已過期（超過 %d 天），改用自動分組" % (fname, asof, max_age)); return None
+        print("%s 使用手動檔 %s：%d 檔，資料日 %s" % (tag, fname, len(v), asof))
+        out.append(v)
+    return tuple(out)
 
 
 class Rate:
@@ -236,7 +314,9 @@ def main():
         prev = []
     sp = wiki_table("List_of_S%26P_500_companies", r"^(Symbol|Ticker)")
     nq = nasdaq100()
-    r1, r2 = russell("r1000", prev), russell("r2000", prev)
+    # 中、小型名單：① 手動檔（官方成分股，200 天內）② Nasdaq 篩選器依市值自動分組 ③ iShares 線上／舊手動檔／上一版
+    got = manual_russell() or russell_auto(prev)
+    r1, r2 = got if got else (russell("r1000", prev), russell("r2000", prev))
     print("標普500 %d 檔、那斯達克100 %d 檔、羅素1000 %d 檔、羅素2000 %d 檔" % (len(sp), len(nq), len(r1), len(r2)))
     if len(sp) < 480 or len(nq) < 90:
         sys.exit("名單數量異常，停止（避免寫入殘缺資料）")
