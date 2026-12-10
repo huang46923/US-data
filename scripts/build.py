@@ -1,8 +1,9 @@
-"""美股資料：名單（標普500 + 那斯達克100）+ SEC 季財報 → data/universe.json、data/fundamentals.json
+"""美股資料：名單（標普500 + 那斯達克100 + 羅素3000＝羅素1000＋羅素2000）+ SEC 季財報 → data/universe.json、data/fundamentals.json、data/fundamentals_hist.json
 股價不在這裡抓（Apps Script 直接抓 Yahoo 日線）。
 環境變數 SEC_UA：SEC 要求的「名稱 + email」User-Agent，例如  GuGuJi Research name@example.com
 """
-import io, json, os, re, sys, time
+import csv, io, json, os, re, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 import requests
@@ -178,55 +179,111 @@ def nasdaq100():
     return wiki_table("Nasdaq-100", r"^(Ticker|Symbol)")
 
 
+ISHARES = {   # 羅素1000＋羅素2000＝羅素3000；用 iShares ETF 每日持股 CSV 取得成分股
+    "r1000": ("https://www.ishares.com/us/products/239707/ishares-russell-1000-etf/1467271812596.ajax?fileType=csv&fileName=IWB_holdings&dataType=fund", 900),
+    "r2000": ("https://www.ishares.com/us/products/239710/ishares-russell-2000-etf/1467271812596.ajax?fileType=csv&fileName=IWM_holdings&dataType=fund", 1800),
+}
+
+
+def russell(tag, prev):
+    """抓不到或數量低於下限 → 沿用上一版 universe.json 裡標同一個 tag 的名單。"""
+    url, need = ISHARES[tag]
+    try:
+        r = requests.get(url, headers={"User-Agent": WEB_UA}, timeout=60)
+        r.raise_for_status()
+        lines = r.text.splitlines()
+        h0 = next(i for i, L in enumerate(lines) if L.startswith("Ticker,"))   # 前面幾行是基金說明
+        v = []
+        for row in csv.DictReader(lines[h0:]):
+            t, ac = (row.get("Ticker") or "").strip(), (row.get("Asset Class") or "").strip()
+            if ac == "Equity" and re.match(r"^[A-Za-z][A-Za-z.\-]{0,5}$", t):
+                v.append(norm(t))
+        if len(v) >= need:
+            return sorted(set(v))
+        print("%s 只抓到 %d 檔，視為異常" % (tag, len(v)))
+    except Exception as e:
+        print("%s（iShares）抓取失敗：" % tag, e)
+    old = [u["t"] for u in prev if tag in (u.get("idx") or [])]
+    print("沿用上一版 %s 名單 %d 檔" % (tag, len(old)))
+    return old
+
+
+class Rate:
+    """多執行緒共用的節流器：SEC 上限 10 次/秒，這裡抓 8 次/秒"""
+    def __init__(self, per_sec):
+        self.gap, self.next, self.lock = 1.0 / per_sec, 0.0, threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.time()
+            t = max(now, self.next)
+            self.next = t + self.gap
+        time.sleep(max(0.0, t - now))
+
+
 def main():
     if not SEC_UA or "@" not in SEC_UA:
         sys.exit("缺少環境變數 SEC_UA（需為「名稱 + email」）")
     os.makedirs(OUT, exist_ok=True)
+    try:
+        prev = json.load(open(os.path.join(OUT, "universe.json")))["list"]
+    except Exception:
+        prev = []
     sp = wiki_table("List_of_S%26P_500_companies", r"^(Symbol|Ticker)")
     nq = nasdaq100()
-    print("標普500 %d 檔、那斯達克100 %d 檔" % (len(sp), len(nq)))
+    r1, r2 = russell("r1000", prev), russell("r2000", prev)
+    print("標普500 %d 檔、那斯達克100 %d 檔、羅素1000 %d 檔、羅素2000 %d 檔" % (len(sp), len(nq), len(r1), len(r2)))
     if len(sp) < 480 or len(nq) < 90:
         sys.exit("名單數量異常，停止（避免寫入殘缺資料）")
-    tickers = sorted(set(sp) | set(nq))
+    big = set(sp) | set(nq)
+    tickers = sorted(big | set(r1) | set(r2))
 
     h = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
     tk = requests.get("https://www.sec.gov/files/company_tickers.json", headers=h, timeout=60)
     tk.raise_for_status()
     cik = {norm(v["ticker"]): "%010d" % v["cik_str"] for v in tk.json().values()}
     title = {norm(v["ticker"]): v.get("title", "") for v in tk.json().values()}
-    uni = [{"t": t, "n": title.get(t, ""), "cik": cik.get(t), "idx": [i for i, L in (("sp500", sp), ("nq100", nq)) if t in L]} for t in tickers]
-    print("對得到 CIK：%d / %d" % (sum(1 for u in uni if u["cik"]), len(uni)))
+    sets = (("sp500", set(sp)), ("nq100", set(nq)), ("r1000", set(r1)), ("r2000", set(r2)))
+    uni = [{"t": t, "n": title.get(t, ""), "cik": cik.get(t), "idx": [i for i, L in sets if t in L]} for t in tickers]
+    nocik = [u["t"] for u in uni if not u["cik"]]
+    print("對得到 CIK：%d / %d；對不到：%s" % (len(uni) - len(nocik), len(uni), ",".join(nocik[:40])))
 
     funds, hist, fail, nodata = {}, {}, [], []
-    for i, u in enumerate(uni):
-        if not u["cik"]:
-            fail.append(u["t"]); continue
+    rate, sess, done = Rate(8), requests.Session(), [0]
+    sess.headers.update(h)
+
+    def one(u):
         for attempt in range(4):
             try:
-                r = requests.get("https://data.sec.gov/api/xbrl/companyfacts/CIK%s.json" % u["cik"], headers=h, timeout=60)
+                rate.wait()
+                r = sess.get("https://data.sec.gov/api/xbrl/companyfacts/CIK%s.json" % u["cik"], timeout=60)
                 if r.status_code in (429, 403, 503):
                     time.sleep(2 + attempt * 3); continue
                 if r.status_code == 404:
-                    break
+                    return "nodata", None                 # SEC 沒有 XBRL 財報（舊版這裡會默默漏掉）
                 r.raise_for_status()
                 c = build_company(r.json(), keep=HIST_KEEP)
-                if c:
-                    hist[u["t"]] = c
-                    funds[u["t"]] = {k: v[-KEEP:] for k, v in c.items()}   # 每個欄位都是等長陣列，取最後 40 季
-                else:
-                    nodata.append(u["t"])
-                break
-            except Exception as e:
+                return ("ok", c) if c else ("nodata", None)
+            except Exception:
                 time.sleep(1 + attempt)
-        else:
-            fail.append(u["t"])
-        time.sleep(0.15)                      # SEC 上限約 10 次/秒，這裡約 6 次/秒
-        if i % 100 == 99:
-            print("進度 %d / %d" % (i + 1, len(uni)))
+        return "fail", None
+
+    todo = [u for u in uni if u["cik"]]
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for u, (st, c) in zip(todo, ex.map(one, todo)):
+            if st == "ok":
+                funds[u["t"]] = {k: v[-KEEP:] for k, v in c.items()}   # 每個欄位都是等長陣列，取最後 40 季
+                if u["t"] in big:
+                    hist[u["t"]] = c                     # 回測只用大型股（羅素2000 的 68 季會讓檔案太大）
+            else:
+                (nodata if st == "nodata" else fail).append(u["t"])
+            done[0] += 1
+            if done[0] % 200 == 0:
+                print("進度 %d / %d" % (done[0], len(todo)))
     print("季財報完成 %d 檔；連線失敗 %d 檔：%s" % (len(funds), len(fail), ",".join(fail[:30])))
-    print("找不到營收序列 %d 檔：%s" % (len(nodata), ",".join(nodata)))
-    if len(funds) < len(uni) * 0.8:
-        sys.exit("成功比例太低，停止（不覆蓋舊資料）")
+    print("找不到營收序列 %d 檔（多為尚無營收的生技股）：%s" % (len(nodata), ",".join(nodata[:60])))
+    if len(fail) > len(todo) * 0.1 or len(funds) < len(big) * 0.8:
+        sys.exit("失敗比例太高，停止（不覆蓋舊資料）")
 
     stamp = date.today().isoformat()
     json.dump({"updated": stamp, "list": uni}, open(os.path.join(OUT, "universe.json"), "w"), separators=(",", ":"))
