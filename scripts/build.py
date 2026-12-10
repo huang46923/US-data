@@ -9,6 +9,7 @@ import requests
 
 SEC_UA = os.environ.get("SEC_UA", "").strip()
 WEB_UA = "Mozilla/5.0 (compatible; gugu-us-data)"
+KEEP, HIST_KEEP = 40, 68     # 網頁用 40 季；回測用 68 季（約 2010 起，SEC XBRL 大約從 2009～2011 開始有）
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
 # ---- 要抓的欄位：key -> (us-gaap 概念優先順序, 單位, 是否為「期間流量」) ----
@@ -97,6 +98,21 @@ def instant(facts, concepts):
     return out
 
 
+def first_filed(facts):
+    """每個期末日「第一次出現在財報」的申報日（回測用的公告日）。
+    掃過全部 us-gaap 概念：同一季的數字之後會在下一年的 10-Q／10-K 當比較數重複出現，公司也可能改用新概念重報舊季，
+    只看單一概念、或取最新申報日，都會把公告日往後推一年以上（舊版的錯誤）。"""
+    gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    ff = {}
+    for c in gaap.values():
+        for arr in (c.get("units") or {}).values():
+            for x in arr:
+                e, f = x.get("end"), x.get("filed")
+                if e and f and f >= e and (e not in ff or f < ff[e]):
+                    ff[e] = f
+    return ff
+
+
 def qlabel(end):
     """期末日 → 日曆季標籤（52/53 週會計年度期末日常落在月初，先往前推 10 天）。"""
     d = datetime.fromisoformat(end) - timedelta(days=10)
@@ -109,7 +125,9 @@ def build_company(facts, keep=40):
     if not base:
         return None
     ends = sorted(base)[-keep:]
-    o = {"e": ends, "ql": [qlabel(e) for e in ends], "fd": [base[e][1] for e in ends], "d4": [1 if base[e][2] else 0 for e in ends]}
+    ff = first_filed(facts)                            # 數值用最新申報（含更正），公告日用第一次申報
+    o = {"e": ends, "ql": [qlabel(e) for e in ends], "fd": [min(ff.get(e, base[e][1]), base[e][1]) for e in ends],
+         "d4": [1 if base[e][2] else 0 for e in ends]}
     da = dict(series.pop("da"))
     dep, amo = series.pop("dep"), series.pop("amo")
     for e in set(dep) | set(amo):                      # 該季沒有合併列示 → 折舊＋無形資產攤銷（有哪項加哪項）
@@ -179,7 +197,7 @@ def main():
     uni = [{"t": t, "n": title.get(t, ""), "cik": cik.get(t), "idx": [i for i, L in (("sp500", sp), ("nq100", nq)) if t in L]} for t in tickers]
     print("對得到 CIK：%d / %d" % (sum(1 for u in uni if u["cik"]), len(uni)))
 
-    funds, fail, nodata = {}, [], []
+    funds, hist, fail, nodata = {}, {}, [], []
     for i, u in enumerate(uni):
         if not u["cik"]:
             fail.append(u["t"]); continue
@@ -191,9 +209,10 @@ def main():
                 if r.status_code == 404:
                     break
                 r.raise_for_status()
-                c = build_company(r.json())
+                c = build_company(r.json(), keep=HIST_KEEP)
                 if c:
-                    funds[u["t"]] = c
+                    hist[u["t"]] = c
+                    funds[u["t"]] = {k: v[-KEEP:] for k, v in c.items()}   # 每個欄位都是等長陣列，取最後 40 季
                 else:
                     nodata.append(u["t"])
                 break
@@ -212,6 +231,7 @@ def main():
     stamp = date.today().isoformat()
     json.dump({"updated": stamp, "list": uni}, open(os.path.join(OUT, "universe.json"), "w"), separators=(",", ":"))
     json.dump({"updated": stamp, "q": funds}, open(os.path.join(OUT, "fundamentals.json"), "w"), separators=(",", ":"))
+    json.dump({"updated": stamp, "q": hist}, open(os.path.join(OUT, "fundamentals_hist.json"), "w"), separators=(",", ":"))   # 只給回測（UsBacktest.gs）用
 
 
 if __name__ == "__main__":
