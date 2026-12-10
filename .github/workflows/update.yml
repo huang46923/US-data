@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90      # 加入羅素3000 後約 3,000 檔，SEC 抓取約 15～30 分鐘
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
