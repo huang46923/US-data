@@ -10,6 +10,7 @@ import requests
 
 SEC_UA = os.environ.get("SEC_UA", "").strip()
 WEB_UA = "Mozilla/5.0 (compatible; gugu-us-data)"
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"   # iShares 對非瀏覽器 UA 可能回網頁而不是 CSV
 KEEP, HIST_KEEP = 40, 68     # 網頁用 40 季；回測用 68 季（約 2010 起，SEC XBRL 大約從 2009～2011 開始有）
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
@@ -188,11 +189,15 @@ ISHARES = {   # 羅素1000＋羅素2000＝羅素3000；用 iShares ETF 每日持
 def russell(tag, prev):
     """抓不到或數量低於下限 → 沿用上一版 universe.json 裡標同一個 tag 的名單。"""
     url, need = ISHARES[tag]
+    r = None
     try:
-        r = requests.get(url, headers={"User-Agent": WEB_UA}, timeout=60)
+        r = requests.get(url, headers={"User-Agent": BROWSER_UA, "Accept": "text/csv,*/*"}, timeout=60)
         r.raise_for_status()
-        lines = r.text.splitlines()
-        h0 = next(i for i, L in enumerate(lines) if L.startswith("Ticker,"))   # 前面幾行是基金說明
+        lines = r.text.lstrip("\ufeff").splitlines()
+        # 表頭前面有幾行基金說明；欄名可能帶引號（"Ticker","Name",…），比對前先去掉引號與 BOM
+        h0 = next((i for i, L in enumerate(lines) if L.lstrip("\ufeff").replace('"', "").startswith("Ticker,")), None)
+        if h0 is None:
+            raise ValueError("找不到表頭 Ticker，回應開頭：" + r.text[:200].replace("\n", " | "))
         v = []
         for row in csv.DictReader(lines[h0:]):
             t, ac = (row.get("Ticker") or "").strip(), (row.get("Asset Class") or "").strip()
@@ -202,7 +207,7 @@ def russell(tag, prev):
             return sorted(set(v))
         print("%s 只抓到 %d 檔，視為異常" % (tag, len(v)))
     except Exception as e:
-        print("%s（iShares）抓取失敗：" % tag, e)
+        print("%s（iShares）抓取失敗：%s %s（HTTP %s）" % (tag, type(e).__name__, e, r.status_code if r is not None else "無回應"))
     old = [u["t"] for u in prev if tag in (u.get("idx") or [])]
     print("沿用上一版 %s 名單 %d 檔" % (tag, len(old)))
     return old
@@ -281,7 +286,7 @@ def main():
             if done[0] % 200 == 0:
                 print("進度 %d / %d" % (done[0], len(todo)))
     print("季財報完成 %d 檔；連線失敗 %d 檔：%s" % (len(funds), len(fail), ",".join(fail[:30])))
-    print("找不到營收序列 %d 檔（多為尚無營收的生技股）：%s" % (len(nodata), ",".join(nodata[:60])))
+    print("找不到營收序列 %d 檔（外國公司用 IFRS 申報、尚無營收的生技股，或營收科目不在清單內）：%s" % (len(nodata), ",".join(nodata[:60])))
     if len(fail) > len(todo) * 0.1 or len(funds) < len(big) * 0.8:
         sys.exit("失敗比例太高，停止（不覆蓋舊資料）")
 
