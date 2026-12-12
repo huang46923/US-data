@@ -115,6 +115,26 @@ def first_filed(facts):
     return ff
 
 
+def shares(facts):
+    """稀釋加權平均股數 {期末日: 股數}（算市值→EV 用）。平均數不能像營收那樣用累計相減：
+    單季（80~100 天）直接用；缺的季末（多半是第4季）改用同一期末的全年數；再沒有就用封面的流通股數（dei）。"""
+    gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    out, fy = {}, {}
+    for x in (gaap.get("WeightedAverageNumberOfDilutedSharesOutstanding", {}).get("units", {}).get("shares") or []):
+        if not x.get("start") or not x.get("end"):
+            continue
+        d = days(x["start"], x["end"])
+        tgt = out if 80 <= d <= 100 else fy if 350 <= d <= 380 else None
+        if tgt is not None and (x["end"] not in tgt or x["filed"] > tgt[x["end"]][1]):
+            tgt[x["end"]] = (x["val"], x["filed"])
+    r = {e: v[0] for e, v in out.items()}
+    for e, v in fy.items():
+        r.setdefault(e, v[0])
+    dei = (facts.get("facts") or {}).get("dei") or {}
+    cov = sorted((x["end"], x["val"]) for x in (dei.get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares") or []) if x.get("end"))
+    return r, cov
+
+
 def qlabel(end):
     """期末日 → 日曆季標籤（52/53 週會計年度期末日常落在月初，先往前推 10 天）。"""
     d = datetime.fromisoformat(end) - timedelta(days=10)
@@ -145,6 +165,13 @@ def build_company(facts, keep=40):
     dbt = {e: ltd[e] if e in ltd else nc.get(e, 0) + cu.get(e, 0) for e in set(ltd) | set(nc) | set(cu)}
     cash = instant(facts, ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"])
     o["eq"], o["dbt"], o["cash"] = [eq.get(e) for e in ends], [dbt.get(e) for e in ends], [cash.get(e) for e in ends]
+    sh, cov = shares(facts)
+    def sh_at(e):   # 該季稀釋股數；沒有就取季末後 120 天內最近一次封面流通股數
+        if e in sh:
+            return sh[e]
+        c = [v for d, v in cov if e <= d <= (datetime.fromisoformat(e) + timedelta(days=120)).date().isoformat()]
+        return c[0] if c else None
+    o["sh"] = [sh_at(e) for e in ends]
     return o
 
 
